@@ -5,6 +5,7 @@ from time import perf_counter
 from fastapi import APIRouter, Depends
 
 from core.config import settings
+from core.limits import MAX_ANSWER_SOURCES
 from core.moderation import (
     INPUT_PROFANITY_MESSAGE,
     MASKED_DOCUMENT_TITLE,
@@ -14,6 +15,7 @@ from core.moderation import (
 )
 from core.security import verify_service_token
 from schemas.rag import AskRequest, AskResponse, Source
+from service.citation_service import select_cited_chunks
 from service.generation_service import generate_answer
 from service.retrieval_service import retrieve
 
@@ -35,15 +37,17 @@ async def ask(data: AskRequest):
         return AskResponse(answer=INPUT_PROFANITY_MESSAGE, sources=[])
 
     started = perf_counter()
+    top_k = min(data.top_k if data.top_k is not None else settings.TOP_K, MAX_ANSWER_SOURCES)
     try:
         chunks = retrieve(
-            retrieval_query, data.course_id, data.top_k, data.mode,
+            retrieval_query, data.course_id, top_k, data.mode,
             author=data.author,
             publish_date_from=data.publish_date_from,
             publish_date_to=data.publish_date_to,
             keywords=data.keywords,
-        )
+        )[:top_k]
         answer = await generate_answer(generation_query, chunks)
+        answer, cited_chunks = select_cited_chunks(answer, chunks)
     except Exception:
         logger.exception("RAG request failed")
         raise
@@ -64,6 +68,6 @@ async def ask(data: AskRequest):
             page=int(c.get("page", 0)),
             fragment=mask_profanity(c["text"][:500]),
         )
-        for c in chunks
+        for c in cited_chunks
     ]
     return AskResponse(answer=answer, sources=sources)
