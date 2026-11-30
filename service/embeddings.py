@@ -1,19 +1,18 @@
 from typing import Any
 
-from chromadb.api.types import Documents, Embeddings, EmbeddingFunction
-
+from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 
 _model = None
 
 
-def get_embedding_model():
+def get_embedding_model(*, device: str | None = None):
     global _model
     if _model is None:
         from sentence_transformers import SentenceTransformer
 
         from core.config import settings
 
-        _model = SentenceTransformer(settings.EMBEDDING_MODEL)
+        _model = SentenceTransformer(settings.EMBEDDING_MODEL, device=device)
     return _model
 
 

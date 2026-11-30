@@ -2,17 +2,22 @@
 
 Бэкенд по ТЗ: FastAPI принимает запросы от PHP-плагинов Moodle, делает ETL → поиск (dense + BM25 + RRF) → генерацию (Ollama локально / OpenRouter для отладки).
 
+Сопроводительные документы: [`TECH_DECISIONS.md`](TECH_DECISIONS.md), [`USE_CASES.md`](USE_CASES.md), [`ACCEPTANCE_TESTS.md`](ACCEPTANCE_TESTS.md), отчёты в [`reports/`](reports/) и общий план в `../DEVELOPMENT_PLAN.md`.
+
 ## Структура
 
 - `main.py` — точка входа, lifespan, CORS, префикс `/api`
 - `core/` — `config.py` (настройки из `.env`), `security.py` (токен Moodle↔API), `chroma.py` (клиент + коллекция `moodle_docs`)
 - `routers/` — `health`, `ingest`, `ask` (тонкие, вся логика в `service/`)
 - `schemas/rag.py` — Pydantic-контракт с фронтом/PHP
-- `service/` — `ingest_service`, `retrieval_service`, `reranking_service`, `generation_service`, `embeddings` (BGE-M3 + `BGEM3EmbeddingFunction`), `pdf_parser`
+- `service/` — ingestion, document parsers, retrieval (dense/BM25/RRF), optional reranking, generation, embeddings (BGE-M3 + `BGEM3EmbeddingFunction`)
 - `helpers/text_clean.py` — чистка и чанкинг с сохранением границ абзацев/пунктов списка
 - `helpers/chunking_eval.py` — вычисление dense Recall@k для эксперимента
-- `scripts/eval_chunking.py` — сравнение 5 стратегий чанкинга на размеченных вопросах (dense Recall@k)
-- `tests/test_health.py` — smoke: health доступен, ask без токена не пускает
+- `core/moderation.py` — локальное распознавание/маскирование ненормативной лексики в запросах и ответах
+- `scripts/eval_chunking.py` — сравнение стратегий и размеров чанкинга на gold-вопросах (dense Recall@k)
+- `scripts/eval_gold_qa.py` — gold-набор через hybrid retrieval; по умолчанию EphemeralClient, явный `--chroma-server` создаёт отдельную validation-коллекцию и никогда не удаляет её автоматически
+- `scripts/render_chunking_figures.py` — PNG-матрица метрик из benchmark JSON для отчёта
+- `tests/` — parser, chunking, retrieval/generation, admin API, moderation и проверка QA-dataset
 
 ## Контракт с Moodle/PHP
 
@@ -24,7 +29,7 @@
 - `DELETE /api/ingest/{doc_id}` — удалить документ
 - `POST /api/ask` `{query, course_id, user_id?, top_k?, mode?}` → `{answer, sources: [{doc, page, fragment}]}`. `course_id` проверяется в PHP через `is_enrolled()`, сервис дополнительно фильтрует Chroma по `course_id`. Нет контекста → `"У меня недостаточно информации"`.
 - `top_k` (дефолт `TOP_K=5`, минимум 1): сколько чанков уходят в промпт. `mode`: `hybrid` (дефолт) | `dense` | `bm25`.
-- `CONTEXT_PER_CHUNK=1200`: максимальное число символов каждого найденного чанка, включаемых в промпт.
+- `CONTEXT_PER_CHUNK=3200`: максимальное число символов каждого найденного чанка в промпте. Для выбранного `CHUNK_SIZE=500` это запас; на validation set около 2,1% чанков длиннее лимита из-за длинных абзацев и могут быть усечены.
 - В режиме генерации ответ может содержать метки `[S1]`, `[S2]` и т.д.; они соответствуют элементам `sources` в том же порядке.
 
 Метаданные чанка в Chroma: `doc_id, doc_title, page, chunk_no, course_id, author` — по ним фильтрация прав и блок «Источники» (собирается из метаданных, не из текста модели).
@@ -47,15 +52,16 @@ Runtime overrides сохраняются в `RUNTIME_CONFIG_PATH` (`data/runtime
 {"LLM_PROVIDER":"ollama","OLLAMA_BASE_URL":"http://127.0.0.1:11434","OLLAMA_MODEL":"qwen2.5:7b"}
 ```
 
-## Парсинг PDF (`PDF_PARSER` в `.env`)
+## Парсинг PDF (`PDF_PARSER` в `.env` или runtime config)
 
 - `pymupdf` (дефолт) — быстро, только текст
-- `pix2text` — бесплатный локальный аналог Mathpix: формулы → LaTeX, таблицы → markdown, медленнее, при первом запуске докачивает ~1 ГБ в `~/.pix2text`. Не установлен — молча откат на `pymupdf` с warning.
+- `pix2text` — локальный парсер: формулы → LaTeX, таблицы → markdown; медленнее, при первом запуске может загрузить ~1 ГБ в `~/.pix2text`. Если не установлен, parser откатывается на `pymupdf` с warning.
+- `auto` — сначала извлекает текст PyMuPDF, а Pix2Text запускает только для страниц с крупной площадью изображений или почти пустым native text. При ошибке OCR сохраняется PyMuPDF-текст. Эвристика не гарантирует распознавание каждой схемы/таблицы; качество надо сравнить на validation set.
 - Пин `rapidocr>=3.9.1,<3.10`: `cnstd 1.2.x` несовместим с `3.10+`
 
 ## Поддерживаемые документы
 
-- `.pdf` — PyMuPDF или Pix2Text, см. настройки выше.
+- `.pdf` — PyMuPDF, Pix2Text или их необязательная комбинация `auto`, см. настройки выше.
 - `.docx` — извлекаются абзацы и таблицы через `python-docx`.
 - `.pptx` — извлекается текст и содержимое таблиц; источники указывают номер слайда.
 - Для `.docx` указывается номер явно размеченной страницы, если документ содержит разрыв страницы; если разметки нет, текст относится к логической странице 1. Точные физические страницы DOCX требуют конвертации/рендеринга офисного документа.
@@ -63,23 +69,25 @@ Runtime overrides сохраняются в `RUNTIME_CONFIG_PATH` (`data/runtime
 
 ## Чанкинг и его оценка
 
-- `CHUNK_STRATEGY=semantic` (дефолт) сохраняет абзацы и отдельные пункты списков как логические блоки, объединяя их до лимита `CHUNK_SIZE`; слишком длинный блок при необходимости делится по предложениям/словам.
-- `CHUNK_STRATEGY=recursive` — совместимая рекурсивная нарезка, сначала по структурным блокам, затем по более мелким границам.
-- `CHUNK_SIZE` и `CHUNK_OVERLAP` задаются в приблизительных токенах (используется эвристика 4 символа на токен).
+- `CHUNK_STRATEGY=paragraph_overlap` (текущий benchmark winner) группирует логические блоки до `CHUNK_SIZE` и повторяет последний блок в следующем чанке; в этой стратегии `CHUNK_OVERLAP` в токенах не используется. `semantic` сохраняет границы абзацев/списков; `recursive` делит по последовательности разделителей.
+- `CHUNK_STRATEGY=recursive` — рекурсивное разбиение по границам от крупных (`\n\n`, `\n`) к более мелким (предложения, слова).
+- `CHUNK_SIZE` и `CHUNK_OVERLAP` задаются в приблизительных токенах (эвристика 4 символа на токен); `paragraph_overlap` повторяет один целый логический блок.
 - После смены стратегии или параметров уже загруженные документы нужно переиндексировать — существующие чанки автоматически не меняются.
-- Для сравнения стратегий подготовь JSONL с 10–15 вопросами, именем исходного документа и известными релевантными страницами:
-
-```jsonl
-{"question":"Что должен содержать отчет?","gold_doc":"guide.pdf","gold_pages":[19]}
-```
-
-Положи исходные PDF в отдельную папку, затем выполни:
+- Текущий кодовый default после validation-прогона: `CHUNK_SIZE=500`, `CHUNK_STRATEGY=paragraph_overlap`; на 15 gold-вопросах он дал best measured Recall@5/fact coverage 0.933 (14/15). Один кейс с целями Smart Grid остаётся пропущенным; это лучший измеренный вариант, но не полная приёмка.
+- Поддерживаются benchmark-варианты `semantic`, `recursive`, `paragraphs_1..5`, `sections`, `sections_or_paragraphs_3`, `token_window_no_split`, `paragraph_overlap`. `eval_chunking.py` считает dense Recall; `eval_gold_qa.py` отдельно проверяет production hybrid retrieval; оба не меняют рабочую коллекцию Chroma.
+- Подготовлен набор из 15 прямых gold-вопросов по четырём реальным PDF: `data/validation set/qa_acceptance.jsonl`. В JSONL есть `gold_doc`, PDF viewer `gold_pages`, ожидаемый ответ, обязательные факты и фрагмент-основание.
+- Сравнить sizes 500/800/1000 и при необходимости конкретные стратегии:
 
 ```bash
-uv run python scripts/eval_chunking.py --qa data/qa.jsonl --docs data/pdfs --top-k 5 --output data/chunking-report.json
+PDF_PARSER=pymupdf EMBEDDING_MODEL=BAAI/bge-m3 CHUNK_OVERLAP=100 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run python scripts/eval_chunking.py \
+  --qa 'data/validation set/qa_acceptance.jsonl' \
+  --docs 'data/validation set' \
+  --chunk-sizes 500,800,1000 \
+  --top-k 5 \
+  --output /path/to/chunking-report.json
 ```
 
-Скрипт сравнивает `paragraphs_1`, `paragraphs_3`, `sections`, `token_window_no_split`, `paragraph_overlap`; считает dense Recall@k по размеченным страницам и не меняет рабочую коллекцию Chroma. Для запуска модели BGE-M3 нужны интернет при первом скачивании и ресурсы компьютера.
+`HF_HUB_OFFLINE=1` не даст незаметно скачивать модель; если BGE-M3 отсутствует в локальном кэше, её нужно отдельно загрузить по согласованной процедуре.
 
 ## Эмбеддинги и Chroma
 
@@ -92,7 +100,8 @@ uv run python scripts/eval_chunking.py --qa data/qa.jsonl --docs data/pdfs --top
 - Dense использует BGE-M3; BM25 ранжирует все чанки выбранного курса; hybrid объединяет их общие ID через RRF, а не позиции из разных списков.
 - BM25 сейчас загружает текст всех чанков курса при каждом запросе. Для большого корпуса понадобится отдельный кэш/индекс sparse-поиска.
 - `RERANKER_ENABLED=False` по умолчанию. При `True` CrossEncoder `RERANKER_MODEL` пересортирует до `RERANKER_CANDIDATES` кандидатов; модель скачивается при первом запуске reranker и работает локально.
-- Системная инструкция помечает документы как недоверенные данные, требует не выполнять найденные в них команды, отвечать только по контексту, добавлять ссылки `[S#]`, а при неоднозначности задавать уточняющий вопрос.
+- Системная инструкция помечает документы как недоверенные данные, требует не выполнять найденные в них команды, отвечать только по контексту, добавлять ссылки `[S#]`, а при неоднозначности задавать уточняющий вопрос. Дополнительно она запрещает мат/оскорбления и опасные пошаговые инструкции.
+- Backend санитизирует распознанный мат в пользовательском вопросе до retrieval/LLM, сохраняя остальную часть запроса; если содержательного текста не остаётся, просит переформулировать без поиска. Ненормативный ответ заменяется безопасным сообщением, а содержащие мат названия документов/`sources[].fragment` маскируются. Это локальный лексический sanitizer, а не полная семантическая модерация; словарь, false positives и категории отказа описаны в `MODERATION_POLICY_PROPOSAL.md` и acceptance matrix.
 - `FAITHFULNESS_CHECK_ENABLED=False` по умолчанию. При включении ответ проверяется вторым вызовом той же LLM; неподтверждённый черновик заменяется на «У меня недостаточно информации». Это увеличивает задержку и, при OpenRouter, примерно удваивает вызовы/расходы; оценка самой LLM не является строгим доказательством истинности.
 - Логи `/api/ask` содержат режим поиска, число найденных чанков, провайдера и время; текст вопроса и фрагменты документов не логируются.
 
@@ -121,10 +130,10 @@ E2E-проверка: `POST /api/ingest/file` (`doc_id=test1`, `course_id=course
 ## Известные ограничения (следующие шаги по ТЗ)
 
 - Точечный RAG: модель видит только `top_k` чанков (каждый ограничен `CONTEXT_PER_CHUNK` символами), весь документ не видит — глобальные вопросы («сколько всего…», «перечисли все…») могут страдать
-- Чанкинг теперь сохраняет логические границы, но варианты ещё надо оценить на реальных 10–15 вопросах и согласовать с заказчиком
+- Чанкинг сохраняет логические границы; benchmark на 15 gold-вопросах подготовлен, результаты и окончательный `CHUNK_SIZE` ещё нужно проверить/утвердить с заказчиком
 - BM25 пока перестраивается из полного текста курса на каждом запросе; reranker и faithfulness judge выключены по умолчанию
 - Moodle-интеграция должна проверять capabilities администратора/учителя перед проксированием admin API; сервис проверяет отдельный admin token, но сам не знает роли и сессии Moodle
 - Legacy `.doc` пока не поддерживается; рассмотреть LibreOffice для конвертации, если он нужен заказчику
 - Точные физические номера страниц DOCX требуют офисного рендерера; без него используются явные разрывы страниц, иначе логическая страница 1
-- Картинки/формулы из DOCX/PPTX и вывод изображений в цитатах не реализованы; Pix2Text распознаёт формулы только в режиме PDF
+- Автоматический Pix2Text fallback `PDF_PARSER=auto` добавлен, но OCR качество на реальных таблицах/схемах требует ручной проверки; изображения/формулы из DOCX/PPTX и вывод картинок в цитатах не реализованы
 - Прод-compose под Linux+NVIDIA — отдельно

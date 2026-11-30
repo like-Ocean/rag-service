@@ -1,4 +1,5 @@
 import re
+from itertools import pairwise
 
 JUNK_HEADERS = [
     "оглавление",
@@ -166,24 +167,107 @@ def _sections(blocks: list[tuple[str, str]]) -> list[list[str]]:
     return sections
 
 
+def _recursive_split(text: str, max_chars: int, separators: list[str]) -> list[str]:
+    if len(text) <= max_chars:
+        return [text.strip()] if text.strip() else []
+    if not separators:
+        return _split_oversized(text, max_chars)
+
+    separator = separators[0]
+    if not separator:
+        return _split_oversized(text, max_chars)
+    if separator not in text:
+        return _recursive_split(text, max_chars, separators[1:])
+
+    pieces: list[str] = []
+    current = ""
+    parts = text.split(separator)
+    for index, part in enumerate(parts):
+        candidate_part = part + (separator if index < len(parts) - 1 else "")
+        if not candidate_part:
+            continue
+        if len(candidate_part.strip()) > max_chars:
+            if current.strip():
+                pieces.append(current.strip())
+                current = ""
+            pieces.extend(_recursive_split(candidate_part.strip(), max_chars, separators[1:]))
+            continue
+
+        if current and len(current) + len(candidate_part) > max_chars:
+            pieces.append(current.strip())
+            current = candidate_part
+        else:
+            current += candidate_part
+
+    if current.strip():
+        pieces.append(current.strip())
+    if not pieces or (len(pieces) == 1 and pieces[0] == text.strip()):
+        return _recursive_split(text, max_chars, separators[1:])
+    return pieces
+
+
+def _add_character_overlap(chunks: list[str], overlap_chars: int) -> list[str]:
+    if overlap_chars <= 0 or len(chunks) < 2:
+        return chunks
+    overlapped = [chunks[0]]
+    for previous, current in pairwise(chunks):
+        prefix = previous[-overlap_chars:]
+        if prefix and not prefix[0].isspace():
+            first_space = prefix.find(" ")
+            if first_space >= 0:
+                prefix = prefix[first_space + 1 :]
+        overlapped.append(f"{prefix.rstrip()}\n{current}" if prefix.strip() else current)
+    return overlapped
+
+
 def split_recursive(text: str, chunk_size: int, overlap: int) -> list[str]:
-    blocks = [value for _, value in _logical_blocks(text)]
-    return _pack_blocks(blocks, max_chars=chunk_size * 4, overlap_chars=overlap * 4)
+    max_chars = chunk_size * 4
+    chunks = _recursive_split(
+        clean_text(text),
+        max_chars,
+        ["\n\n", "\n", ". ", "? ", "! ", "; ", ": ", " ", ""],
+    )
+    return _add_character_overlap(chunks, overlap * 4)
 
 
-def split_by_strategy(text: str, strategy: str, chunk_size: int) -> list[str]:
+def split_by_strategy(
+    text: str, strategy: str, chunk_size: int, overlap: int = 0
+) -> list[str]:
     blocks_with_kind = _logical_blocks(text)
     blocks = [value for _, value in blocks_with_kind]
     max_chars = chunk_size * 4
 
-    if strategy == "paragraphs_1":
-        return blocks
-    if strategy == "paragraphs_3":
-        return _pack_blocks(blocks, max_chars=max_chars, max_blocks=3, split_oversized=False)
+    if strategy in {"semantic", "recursive"}:
+        return split_text(text, chunk_size, overlap=overlap, strategy=strategy)
+
+    paragraph_match = re.fullmatch(r"paragraphs_([1-5])", strategy)
+    if paragraph_match:
+        return _pack_blocks(
+            blocks,
+            max_chars=max_chars,
+            max_blocks=int(paragraph_match.group(1)),
+            split_oversized=False,
+        )
     if strategy == "sections":
         chunks: list[str] = []
         for section in _sections(blocks_with_kind):
             chunks.extend(_pack_blocks(section, max_chars=max_chars, split_oversized=False))
+        return chunks
+    if strategy == "sections_or_paragraphs_3":
+        chunks: list[str] = []
+        for section in _sections(blocks_with_kind):
+            section_text = "\n\n".join(section)
+            if len(section) <= 5 and len(section_text) <= max_chars:
+                chunks.append(section_text)
+            else:
+                chunks.extend(
+                    _pack_blocks(
+                        section,
+                        max_chars=max_chars,
+                        max_blocks=3,
+                        split_oversized=False,
+                    )
+                )
         return chunks
     if strategy == "token_window_no_split":
         return _pack_blocks(blocks, max_chars=max_chars, split_oversized=False)
@@ -198,4 +282,12 @@ def split_text(text: str, chunk_size: int, overlap: int, strategy: str = "semant
         return _pack_blocks(blocks, max_chars=chunk_size * 4, overlap_chars=overlap * 4)
     if strategy == "recursive":
         return split_recursive(text, chunk_size, overlap)
+    if strategy == "paragraph_overlap":
+        blocks = [value for _, value in _logical_blocks(text)]
+        return _pack_blocks(
+            blocks,
+            max_chars=chunk_size * 4,
+            overlap_blocks=1,
+            split_oversized=False,
+        )
     raise ValueError(f"Unknown CHUNK_STRATEGY: {strategy}")

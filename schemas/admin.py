@@ -57,8 +57,8 @@ class RuntimeConfigPatch(BaseModel):
         max_length=200,
     )
     RERANKER_CANDIDATES: int | None = Field(default=None, ge=1, le=1000)
-    PDF_PARSER: Literal["pymupdf", "pix2text"] | None = None
-    CHUNK_STRATEGY: Literal["semantic", "recursive"] | None = None
+    PDF_PARSER: Literal["pymupdf", "pix2text", "auto"] | None = None
+    CHUNK_STRATEGY: Literal["semantic", "recursive", "paragraph_overlap"] | None = None
     CHUNK_SIZE: int | None = Field(default=None, ge=1, le=10000)
     CHUNK_OVERLAP: int | None = Field(default=None, ge=0, le=5000)
     CONTEXT_PER_CHUNK: int | None = Field(default=None, ge=1, le=100000)

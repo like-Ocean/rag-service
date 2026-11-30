@@ -6,3 +6,10 @@ chroma_data/
 data/
 *.log
 .DS_Store
+.pytest_cache/
+.ruff_cache/
+reports/
+ACCEPTANCE_TESTS.md
+MODERATION_POLICY_PROPOSAL.md
+TECH_DECISIONS.md
+USE_CASES.md

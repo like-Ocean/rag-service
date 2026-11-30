@@ -123,6 +123,19 @@ def test_config_api_masks_api_key_and_accepts_local_ollama_settings(monkeypatch)
     assert updated.json()["config"]["LLM_PROVIDER"] == "ollama"
 
 
+def test_runtime_config_accepts_auto_pdf_parser(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "PDF_PARSER", "pymupdf")
+    store = RuntimeConfigStore(tmp_path / "runtime-config.json")
+
+    public, updated = store.update(
+        RuntimeConfigPatch(PDF_PARSER="auto", CHUNK_STRATEGY="paragraph_overlap")
+    )
+
+    assert updated == ["PDF_PARSER", "CHUNK_STRATEGY"]
+    assert public["PDF_PARSER"] == "auto"
+    assert public["CHUNK_STRATEGY"] == "paragraph_overlap"
+
+
 def test_reindex_reports_manual_uploads_as_not_reindexable(monkeypatch):
     class FakeCollection:
         def get(self, where=None, include=None):
