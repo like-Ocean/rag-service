@@ -1,5 +1,8 @@
 # RAG-микросервис умного поиска Moodle
 
+
+
+
 Бэкенд по ТЗ: FastAPI принимает запросы от PHP-плагинов Moodle, делает ETL → поиск (dense + BM25 + RRF) → генерацию (Ollama локально / OpenRouter для отладки).
 
 Сопроводительные документы: [`TECH_DECISIONS.md`](TECH_DECISIONS.md), [`USE_CASES.md`](USE_CASES.md), [`ACCEPTANCE_TESTS.md`](ACCEPTANCE_TESTS.md), отчёты в [`reports/`](reports/) и общий план в `../DEVELOPMENT_PLAN.md`.
